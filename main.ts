@@ -10,14 +10,23 @@
 //         turned into a probability with a logistic link on
 //         (predicted log visits - log(visits still needed to reach 100k)) / 1.2;
 //       - logistic regression predicting P(breakout) directly.
-//   * Both models share one 18-feature vector per game, standardised with the
+//   * Both models share one 19-feature vector per game, standardised with the
 //     practice-set means / sds shipped below. The features are all derived
 //     from the snapshot: recent daily level, log-linear growth slope (whole
 //     window, last week, and first-half acceleration), second-half / first-half
 //     daily ratio, new-launch debut strength, favorites share, session
 //     length, single-spike fade, distance-to-target at the current rate,
 //     recent volatility, level relative to the snapshot median, latest-day
-//     momentum, and history length.
+//     momentum, history length, and slope persistence (the product of the
+//     first-half and second-half growth slopes: growth sustained across both
+//     halves of the window, added in v2 — it lifted both the in-sample mean
+//     and leave-one-out CV on the practice snapshots).
+//   * v2 also evaluated setting the list length from the week's expected
+//     breakout count (the sum of blended probabilities): rejected. The
+//     blended scores are ranking scores, not calibrated counts — summed over
+//     ~300 eligible games they run far above the true breakout count in
+//     every week type, so the lists came out too long and diluted the score
+//     (practice mean 0.58 vs 0.65). The week-type lengths below stay.
 //   * Week-type gate from the platform itself: the median across ALL games of
 //     (second-half daily mean / first-half daily mean). Practice weeks split
 //     cleanly: no-breakout weeks 0.86-0.89, quiet 0.95-0.98, normal 1.03-1.05,
@@ -42,11 +51,11 @@ import { basename, join } from "node:path";
 // Feature order: [log last3, slope, slope^2, slope7, accel, log ratio,
 //   is-new, new*log last1, log age, favr*10, sess/10, log spike,
 //   spike*faded, log(need/last3), cv, log(last3/plat median), log(last1/last3),
-//   nonzero-days/14]. Weights include the bias as element 0.
-const FEAT_MU = [4.681772, 0.016264, 0.00943, 0.014196, 0.007963, 0.900398, 0.143656, 0.83646, 3.572775, 0.524672, 1.389871, 0.625509, 0.311473, 6.76521, 0.294106, -0.564585, 0.014919, 0.852258];
-const FEAT_SD = [1.589163, 0.095735, 0.017986, 0.128079, 0.135239, 1.496204, 0.35074, 2.079303, 1.581743, 0.29847, 0.774814, 0.769199, 0.57542, 1.621902, 0.329076, 1.58917, 0.309001, 0.287697];
-const RIDGE_W = [8.008203, 0.490991, 0.495378, 0.012219, 0.031076, -0.332442, 0.011169, 0.440213, -0.337387, -0.167993, 0.05803, 0.060899, 0.015348, -0.225554, -0.290497, -0.282605, 0.733851, 0.273364, 0.276442];
-const LOGREG_W = [-4.651282, 0.411768, 0.622763, 0.146092, 0.329384, -0.646597, 0.103861, -0.02878, 0.087874, -0.016428, 0.348029, 0.19871, 0.238729, -0.504934, -0.388029, -0.444254, 0.478171, 0.509767, 0.350204];
+//   nonzero-days/14, slope persistence]. Weights include the bias as element 0.
+const FEAT_MU = [4.681772, 0.016264, 0.00943, 0.014196, 0.007963, 0.900398, 0.143656, 0.83646, 3.572775, 0.524672, 1.389871, 0.602535, 0.302304, 6.76521, 0.294106, -0.571251, 0.014919, 0.852258, 0.02404];
+const FEAT_SD = [1.589163, 0.095735, 0.017986, 0.128079, 0.135239, 1.496204, 0.35074, 2.079303, 1.581743, 0.29847, 0.774814, 0.762052, 0.568202, 1.621902, 0.329076, 1.589273, 0.309001, 0.287697, 0.139102];
+const RIDGE_W = [9.04955, -0.535974, 0.392939, 0.02394, -0.046629, -0.216326, -0.421789, 0.193643, -0.103605, 0.635126, 0.045856, 0.047725, -0.09616, 0.166296, -1.505308, -0.299081, 0.438484, 0.200079, -0.445404, 0.182379];
+const LOGREG_W = [-5.78357, 0.535721, 0.806634, 0.021037, -0.052171, -0.351439, 0.245086, 0.216445, 0.055131, -0.032488, 0.42978, 0.302464, 0.109086, -0.768183, -0.526375, -0.546775, 0.766715, 0.676185, 0.662335, 0.505928];
 
 const PLAT_EMPTY = 0.91; // platform ratio below this: week where nothing broke out
 const PROB_MIN = 0.05; // minimum blended probability to list a game
@@ -123,6 +132,12 @@ function features(g: Game, platMedLast3: number): number[] {
   const slope = clamp(logSlope(d, allIdx), -0.3, 0.35);
   const slope7 = clamp(logSlope(d, last7.map((_, k) => n - last7.length + k)), -0.3, 0.35);
   const slope1 = logSlope(d, d.slice(0, h).map((_, i) => i));
+  const slope2 = logSlope(d, d.slice(h).map((_, k) => h + k));
+  // Slope persistence: product of the two half-window slopes (each clamped).
+  // Positive when growth (or decline) agrees across both halves, negative
+  // when the halves disagree; scaled by 10 to sit near the other features.
+  const persist =
+    clamp(slope1, -0.3, 0.35) * clamp(slope2, -0.3, 0.35) * 10;
   const nz = d.filter((v) => v > 0).length;
   const sorted = [...d].sort((a, b) => a - b);
   const med = sorted.length > 0 ? sorted[Math.floor(sorted.length / 2)]! : 0;
@@ -163,6 +178,7 @@ function features(g: Game, platMedLast3: number): number[] {
     Math.log(l3 / Math.max(platMedLast3, 1)),
     Math.log(l1 / l3),
     Math.min(nz, 14) / 14,
+    persist,
   ];
 }
 
